@@ -161,9 +161,8 @@ jobs:
       # serialized per repo, so one that exists now was left behind by an
       # earlier run (cancelled, or kept because it still held resources).
       # Finish its teardown first: same script as "Check for leaked
-      # resources", without the first wait (the earlier run had its time).
-      # Fails, and keeps the control plane, if its resources can't be
-      # deleted: deleting it would orphan them.
+      # resources". Fails, and keeps the control plane, if its resources
+      # can't be deleted: deleting it would orphan them.
       - name: Finish leftover e2e teardowns
         id: before
         if: steps.tests.outputs.present == 'true' && steps.ctx.outcome == 'success'
@@ -172,21 +171,20 @@ jobs:
         run: &teardown |
           # One script for both teardown steps (YAML anchor).
           #
-          # For each of this repo's e2e control planes:
-          # 1. Delete the test's top-level resources (the manifests up
-          #    annotates with cli.upbound.io/e2etest; a passed test deleted
-          #    them already, a failed one didn't), so the teardown goes through
-          #    Crossplane as it would for a user.
-          # 2. Wait until no managed resource is left, up to the tests' longest
-          #    cleanupTimeoutSeconds (1800 s without one; a cluster's teardown
-          #    takes 10-20 minutes). Skipped before a run.
-          # 3. Still some left: delete all managed resources directly (no
-          #    composition order, so a missing Usage can't hold them) and wait
-          #    up to 15 more minutes. The providers delete them with their own
-          #    credentials, which live only as long as the control plane.
-          # 4. Empty: delete the control plane. Not empty: a leak. Report the
-          #    managed resources left, keep the control plane, so its providers
-          #    keep trying (the next run checks again), and fail.
+          # For each of this repo's e2e control planes, until no managed
+          # resource is left or the tests' longest cleanupTimeoutSeconds passed
+          # (1800 s without one; a cluster's teardown takes 10-20 minutes):
+          # - delete what only the test owns: the manifests up annotates with
+          #   cli.upbound.io/e2etest (a passed test deleted them already, a
+          #   failed one didn't), and managed resources no composite controls
+          #   (e.g. put into the test's extraResources, which up never
+          #   deletes). Composed resources are left to their composites, so
+          #   the teardown keeps Crossplane's order (Usages). Retried on each
+          #   round, since a Usage can reject a delete until its user is gone.
+          # - count the managed resources left.
+          # Empty: delete the control plane. Not empty: a leak. Report the
+          # managed resources left, keep the control plane, so its providers
+          # keep trying (the next run checks again), and fail.
           #
           # GitHub runs this with bash -e: a failed lookup (e.g. no claim
           # category) must not end the teardown, so errexit is off.
@@ -197,8 +195,6 @@ jobs:
           [ -n "${PROJECT}" ] || { echo "::error::no metadata.name in upbound.yaml"; exit 1; }
           timeout=$(grep -rhoE 'cleanupTimeoutSeconds *[:=] *[0-9]+' tests/e2etest-* 2>/dev/null | grep -oE '[0-9]+$' | sort -n | tail -1)
           timeout=${timeout:-1800}
-          [ "${MODE}" = before ] && timeout=0
-          escalate=900
           up ctx "${BASE}" >/dev/null || { echo "::error::cannot switch up context"; exit 1; }
           out=$(up ctp list --format json) || { echo "::error::cannot list control planes"; exit 1; }
           [ "${out}" = "No control planes found" ] && out='[]'
@@ -212,20 +208,18 @@ jobs:
             grep -q "doesn't have a resource type" /tmp/kubectl.err && { echo '{"items":[]}'; return 0; }
             cat /tmp/kubectl.err >&2; return 1
           }
-          # Waits until no managed resource is left (0) or $1 seconds passed (1).
-          wait_empty() {
-            local deadline=$(( $(date +%s) + $1 )) n
-            while :; do
-              if mrs=$(managed); then
-                n=$(jq '.items | length' <<<"${mrs}")
-                [ "${n}" -eq 0 ] && return 0
-                echo "$(date -u +%H:%M:%S) ${n} managed resources left"
-              else
-                echo "$(date -u +%H:%M:%S) cannot list managed resources"
-              fi
-              [ "$(date +%s)" -ge "${deadline}" ] && return 1
-              sleep 30
+          # Deletes what only the test owns (see above), if not deleting yet.
+          delete_test_owned() {
+            local cat
+            for cat in composite claim; do
+              kubectl get "${cat}" -A -o json 2>/dev/null \
+                | jq -r '.items[] | select(.metadata.annotations["cli.upbound.io/e2etest"] == "true")
+                    | select(.metadata.deletionTimestamp == null)
+                    | "\(.kind | ascii_downcase).\(.apiVersion | split("/")[0]) \(.metadata.name) \(.metadata.namespace // "")"'
             done
+            jq -r '.items[] | select([.metadata.ownerReferences[]? | select(.controller == true)] | length == 0)
+                | select(.metadata.deletionTimestamp == null)
+                | "\(.kind | ascii_downcase).\(.apiVersion | split("/")[0]) \(.metadata.name) \(.metadata.namespace // "")"' <<<"${mrs}"
           }
           clean="" leaked=""
           for c in ${ctps}; do
@@ -234,23 +228,23 @@ jobs:
               echo "::error::cannot connect to ${c}; keeping it (it may hold resources)"
               leaked="${leaked} ${c}"; echo "::endgroup::"; continue
             fi
-            for cat in composite claim; do
-              kubectl get "${cat}" -A -o json 2>/dev/null \
-                | jq -r '.items[] | select(.metadata.annotations["cli.upbound.io/e2etest"] == "true") | select(.metadata.deletionTimestamp == null)
-                    | "\(.kind | ascii_downcase).\(.apiVersion | split("/")[0]) \(.metadata.name) \(.metadata.namespace // "")"' \
-                | while read -r kind name ns; do
-                    echo "Deleting ${kind}/${name} ${ns:+(namespace ${ns})}"
-                    kubectl delete "${kind}" "${name}" ${ns:+-n "${ns}"} --wait=false || true
-                  done
+            deadline=$(( $(date +%s) + timeout )) empty=false
+            while :; do
+              if mrs=$(managed); then
+                delete_test_owned | while read -r kind name ns; do
+                  echo "Deleting ${kind}/${name}${ns:+ (namespace ${ns})}"
+                  kubectl delete "${kind}" "${name}" ${ns:+-n "${ns}"} --wait=false || true
+                done
+                n=$(jq '.items | length' <<<"${mrs}")
+                [ "${n}" -eq 0 ] && { empty=true; break; }
+                echo "$(date -u +%H:%M:%S) ${n} managed resources left"
+              else
+                echo "$(date -u +%H:%M:%S) cannot list managed resources"
+                mrs='{"items":[]}'
+              fi
+              [ "$(date +%s)" -ge "${deadline}" ] && break
+              sleep 30
             done
-            mrs='{"items":[]}' empty=true
-            if ! wait_empty "${timeout}"; then
-              echo "Deleting all managed resources directly"
-              # Unpause first: an older version of this workflow paused leaks.
-              kubectl annotate managed -A --all crossplane.io/paused- >/dev/null 2>&1
-              kubectl delete managed -A --all --wait=false
-              wait_empty "${escalate}" || empty=false
-            fi
             if ${empty}; then
               echo "No managed resources left."; clean="${clean} ${c}"
             else
