@@ -47,6 +47,15 @@ name: End to End Testing
 # label). Now the label only asks for a run that a reviewer approves.
 #
 # Repos without tests/e2etest-* pass this check trivially.
+#
+# Leak check: up's own cleanup waits only for the test's top-level resources,
+# not for the managed resources they composed, then tears the control plane
+# down and passes the test. Resources still being deleted then lose their
+# provider and stay in the cloud (a GKE cluster in every configuration-gcp-ctp
+# run, an Azure VNet after a green configuration-azure-ctp run). So, as uptest
+# did (kubectl wait managed --all --for=delete), the workflow tears the control
+# planes down itself, only once they hold no managed resources; otherwise the
+# run fails and keeps them. See "Check for leaked resources".
 
 on:
   # On pull_request the required check e2e passes with a notice; e2e itself
@@ -68,6 +77,8 @@ jobs:
     name: e2e-run
     if: github.event_name == 'merge_group'
     environment: e2e
+    permissions: &e2e-permissions
+      contents: read
     # Real clusters and databases: the slowest suites take about 90 minutes.
     # Keep this below the merge queue's checkResponseTimeoutMinutes.
     timeout-minutes: 180
@@ -147,61 +158,157 @@ jobs:
         run: up ctx ${{ env.UP_ORG }}/upbound-gcp-us-central-1/${{ env.UP_GROUP }}
 
       # up test names its control planes <project>-uptest-<test>. Runs are
-      # serialized per repo, so one that exists now was left behind by a
-      # cancelled run and would collide with this one: delete it and wait until
-      # it is gone. Fails the run if the control planes can't be listed.
-      - name: Delete leftover e2e control planes
+      # serialized per repo, so one that exists now was left behind by an
+      # earlier run (cancelled, or kept because it still held resources).
+      # Finish its teardown first: same script as "Check for leaked
+      # resources", without the first wait (the earlier run had its time).
+      # Fails, and keeps the control plane, if its resources can't be
+      # deleted: deleting it would orphan them.
+      - name: Finish leftover e2e teardowns
+        id: before
         if: steps.tests.outputs.present == 'true' && steps.ctx.outcome == 'success'
         env:
-          CLEANUP: before
-        run: &delete-control-planes |
-          # One script for both cleanup steps (YAML anchor). up ctp list ignores
-          # --group and lists the group of the current up context, which the
-          # "Switch up context" step set to UP_GROUP.
-          set -euo pipefail
-          strict=true
-          [ "${CLEANUP}" = after ] && strict=false
-          fail() {
-            if ${strict}; then echo "::error::$*"; exit 1; fi
-            echo "::warning::$*"; exit 0
-          }
+          MODE: before
+        run: &teardown |
+          # One script for both teardown steps (YAML anchor).
+          #
+          # For each of this repo's e2e control planes:
+          # 1. Delete the test's top-level resources (the manifests up
+          #    annotates with cli.upbound.io/e2etest; a passed test deleted
+          #    them already, a failed one didn't), so the teardown goes through
+          #    Crossplane as it would for a user.
+          # 2. Wait until no managed resource is left, up to the tests' longest
+          #    cleanupTimeoutSeconds (1800 s without one; a cluster's teardown
+          #    takes 10-20 minutes). Skipped before a run.
+          # 3. Still some left: delete all managed resources directly (no
+          #    composition order, so a missing Usage can't hold them) and wait
+          #    up to 15 more minutes. The providers delete them with their own
+          #    credentials, which live only as long as the control plane.
+          # 4. Empty: delete the control plane. Not empty: a leak. Report the
+          #    managed resources left, keep the control plane, so its providers
+          #    keep trying (the next run checks again), and fail.
+          #
+          # GitHub runs this with bash -e: a failed lookup (e.g. no claim
+          # category) must not end the teardown, so errexit is off.
+          set +e
+          set -uo pipefail
+          BASE="${UP_ORG}/upbound-gcp-us-central-1/${UP_GROUP}"
           PROJECT=$(awk '/^metadata:/{m=1; next} m && /^  name:/{print $2; exit}' upbound.yaml)
-          [ -n "${PROJECT}" ] || fail "no metadata.name in upbound.yaml"
-          stale() {
+          [ -n "${PROJECT}" ] || { echo "::error::no metadata.name in upbound.yaml"; exit 1; }
+          timeout=$(grep -rhoE 'cleanupTimeoutSeconds *[:=] *[0-9]+' tests/e2etest-* 2>/dev/null | grep -oE '[0-9]+$' | sort -n | tail -1)
+          timeout=${timeout:-1800}
+          [ "${MODE}" = before ] && timeout=0
+          escalate=900
+          up ctx "${BASE}" >/dev/null || { echo "::error::cannot switch up context"; exit 1; }
+          out=$(up ctp list --format json) || { echo "::error::cannot list control planes"; exit 1; }
+          [ "${out}" = "No control planes found" ] && out='[]'
+          ctps=$(jq -r --arg p "${PROJECT}-uptest-" '.[] | select(.metadata.deletionTimestamp == null) | .metadata.name | select(startswith($p))' <<<"${out}")
+          [ -z "${ctps}" ] && { echo "No e2e control planes."; exit 0; }
+
+          # No managed resource CRD installed yet (e.g. setup failed): none left.
+          managed() {
             local out
-            out=$(up ctp list --format json) || return 1
-            # An empty group prints this text instead of JSON.
-            [ "${out}" = "No control planes found" ] && return 0
-            jq -r --arg p "${PROJECT}-uptest-" '.[].metadata.name | select(startswith($p))' <<<"${out}"
+            if out=$(kubectl get managed -A -o json 2>/tmp/kubectl.err); then echo "${out}"; return 0; fi
+            grep -q "doesn't have a resource type" /tmp/kubectl.err && { echo '{"items":[]}'; return 0; }
+            cat /tmp/kubectl.err >&2; return 1
           }
-          names=$(stale) || fail "cannot list control planes"
-          for c in ${names}; do
+          # Waits until no managed resource is left (0) or $1 seconds passed (1).
+          wait_empty() {
+            local deadline=$(( $(date +%s) + $1 )) n
+            while :; do
+              if mrs=$(managed); then
+                n=$(jq '.items | length' <<<"${mrs}")
+                [ "${n}" -eq 0 ] && return 0
+                echo "$(date -u +%H:%M:%S) ${n} managed resources left"
+              else
+                echo "$(date -u +%H:%M:%S) cannot list managed resources"
+              fi
+              [ "$(date +%s)" -ge "${deadline}" ] && return 1
+              sleep 30
+            done
+          }
+          clean="" leaked=""
+          for c in ${ctps}; do
+            echo "::group::${c}"
+            if ! up ctx "${BASE}/${c}" >/dev/null; then
+              echo "::error::cannot connect to ${c}; keeping it (it may hold resources)"
+              leaked="${leaked} ${c}"; echo "::endgroup::"; continue
+            fi
+            for cat in composite claim; do
+              kubectl get "${cat}" -A -o json 2>/dev/null \
+                | jq -r '.items[] | select(.metadata.annotations["cli.upbound.io/e2etest"] == "true") | select(.metadata.deletionTimestamp == null)
+                    | "\(.kind | ascii_downcase).\(.apiVersion | split("/")[0]) \(.metadata.name) \(.metadata.namespace // "")"' \
+                | while read -r kind name ns; do
+                    echo "Deleting ${kind}/${name} ${ns:+(namespace ${ns})}"
+                    kubectl delete "${kind}" "${name}" ${ns:+-n "${ns}"} --wait=false || true
+                  done
+            done
+            mrs='{"items":[]}' empty=true
+            if ! wait_empty "${timeout}"; then
+              echo "Deleting all managed resources directly"
+              # Unpause first: an older version of this workflow paused leaks.
+              kubectl annotate managed -A --all crossplane.io/paused- >/dev/null 2>&1
+              kubectl delete managed -A --all --wait=false
+              wait_empty "${escalate}" || empty=false
+            fi
+            if ${empty}; then
+              echo "No managed resources left."; clean="${clean} ${c}"
+            else
+              leaked="${leaked} ${c}"
+              {
+                echo "### ❌ ${c}: managed resources left"
+                echo
+                echo "| Resource | External name | Deleting | Synced | Message |"
+                echo "|---|---|---|---|---|"
+                jq -r '.items[] | ((.status.conditions // []) | map(select(.type == "Synced")) | .[0] // {}) as $s
+                  | "| \(.kind)/\(.metadata.name)\(if .metadata.namespace then " (\(.metadata.namespace))" else "" end) | \(.metadata.annotations["crossplane.io/external-name"] // "-") | \(if .metadata.deletionTimestamp then "yes" else "no" end) | \($s.status // "-") | \(($s.message // "-") | gsub("\\|"; "/") | .[0:200]) |"' <<<"${mrs}"
+                echo
+              } | tee -a "${GITHUB_STEP_SUMMARY}"
+            fi
+            echo "::endgroup::"
+          done
+
+          up ctx "${BASE}" >/dev/null || { echo "::error::cannot switch up context"; exit 1; }
+          for c in ${clean}; do
             echo "Deleting control plane ${c}"
             up ctp delete "${c}" || echo "::warning::cannot delete ${c}"
           done
-          ${strict} || exit 0
-          # Before a run: wait until they are gone, or up test would collide.
+          if [ -n "${leaked}" ]; then
+            echo "::error title=e2e leak::Managed resources left on${leaked}. Kept the control plane(s), so their providers keep deleting; the next run checks again. Fix the teardown (see the job summary)."
+            exit 1
+          fi
+          [ "${MODE}" = after ] && exit 0
+          # Before a run: wait until the deleted control planes are gone, or up
+          # test would collide with them.
           for _ in $(seq 1 60); do
-            names=$(stale) || fail "cannot list control planes"
-            [ -z "${names}" ] && exit 0
+            out=$(up ctp list --format json) || { echo "::error::cannot list control planes"; exit 1; }
+            [ "${out}" = "No control planes found" ] && exit 0
+            left=$(jq -r --arg p "${PROJECT}-uptest-" '.[].metadata.name | select(startswith($p))' <<<"${out}")
+            [ -z "${left}" ] && exit 0
             sleep 10
           done
-          fail "control planes still being deleted: ${names//$'\n'/ }"
+          echo "::error::control planes still being deleted: ${left//$'\n'/ }"
+          exit 1
 
+      # --skip-control-plane-cleanup: up still deletes the test's resources
+      # when the test passes (its delete step), but doesn't tear the control
+      # plane down: "Check for leaked resources" does, once it is empty.
       - name: Run e2e tests
+        id: run
         if: steps.tests.outputs.present == 'true'
         run: |
           shopt -s nullglob
           tests=(tests/e2etest-*)
-          up test run "${tests[@]}" --e2e
+          up test run "${tests[@]}" --e2e --skip-control-plane-cleanup
 
-      # Also after a failed or cancelled run, so nothing is left behind. Best
-      # effort: a cleanup problem only warns here.
-      - name: Delete e2e control planes
-        if: always() && steps.ctx.outcome == 'success'
+      # Also after a failed or cancelled run. Fails the run when managed
+      # resources remain (a leak) and keeps their control plane.
+      - name: Check for leaked resources
+        id: leaks
+        if: always() && steps.tests.outputs.present == 'true' && steps.ctx.outcome == 'success'
         env:
-          CLEANUP: after
-        run: *delete-control-planes
+          MODE: after
+        run: *teardown
 
   # The pre-merge run (see the header): e2e-run's steps in the environment
   # e2e-pr. The report job doesn't need it, so the check e2e never waits for an
@@ -214,6 +321,7 @@ jobs:
       && github.event.sender.type != 'Bot'
       && github.event.pull_request.head.repo.full_name == github.repository
     environment: e2e-pr
+    permissions: *e2e-permissions
     timeout-minutes: 180
     env: *e2e-env
     concurrency: *e2e-lock
